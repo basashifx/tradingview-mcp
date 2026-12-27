@@ -5,10 +5,14 @@
  */
 import { evaluate, evaluateAsync, getClient } from '../connection.js';
 
+// Monaco's overflow-widget holder carries the same classes as the editor and can
+// precede it in the DOM; only the editor itself has data-uri.
+export const PINE_MONACO = '.monaco-editor.pine-editor-monaco[data-uri]';
+
 // ── Monaco finder (injected into TV page) ──
-const FIND_MONACO = `
+export const FIND_MONACO = `
   (function findMonacoEditor() {
-    var container = document.querySelector('.monaco-editor.pine-editor-monaco');
+    var container = document.querySelector('${PINE_MONACO}');
     if (!container) return null;
     var el = container;
     var fiberKey;
@@ -35,42 +39,128 @@ const FIND_MONACO = `
   })()
 `;
 
-/**
- * Opens the Pine Editor panel and waits for Monaco to become available.
- * Returns true if editor is accessible, false on timeout.
- */
-export async function ensurePineEditorOpen() {
-  const already = await evaluate(`
-    (function() {
-      var m = ${FIND_MONACO};
-      return m !== null;
-    })()
-  `);
-  if (already) return true;
-
-  await evaluate(`
-    (function() {
-      var bwb = window.TradingView && window.TradingView.bottomWidgetBar;
-      if (!bwb) return;
+// Pine Editor lives in a right-side split view or an overlay dialog. Older builds
+// without pineEditorApi() have it in the bottom panel.
+const REQUEST_PINE_EDITOR_OPEN = `
+  (function() {
+    var api = window.TradingViewApi;
+    if (api && typeof api.pineEditorApi === 'function') { api.pineEditorApi().open(); return; }
+    var bwb = window.TradingView && window.TradingView.bottomWidgetBar;
+    if (bwb) {
       if (typeof bwb.activateScriptEditorTab === 'function') bwb.activateScriptEditorTab();
       else if (typeof bwb.showWidget === 'function') bwb.showWidget('pine-editor');
-    })()
-  `);
+    }
+    var btn = document.querySelector('[aria-label="Pine"]')
+      || document.querySelector('[data-name="pine-dialog-button"]');
+    if (btn) btn.click();
+  })()
+`;
 
-  await evaluate(`
-    (function() {
-      var btn = document.querySelector('[aria-label="Pine"]')
-        || document.querySelector('[data-name="pine-dialog-button"]');
-      if (btn) btn.click();
-    })()
-  `);
+// The right-side editor leaves the DOM when closed or collapsed, while a minimized
+// bottom panel keeps it, so only the latter needs a height check.
+const IS_PINE_EDITOR_OPEN = `
+  (function() {
+    var monaco = document.querySelector('${PINE_MONACO}');
+    if (!monaco) return false;
+    var bottom = monaco.closest('[class*="layout__area--bottom"]');
+    return bottom ? bottom.offsetHeight > 50 : true;
+  })()
+`;
 
-  for (let i = 0; i < 50; i++) {
-    await new Promise(r => setTimeout(r, 200));
-    const ready = await evaluate(`(function() { return ${FIND_MONACO} !== null; })()`);
-    if (ready) return true;
+// Right after opening, Monaco holds an empty in-memory model until the saved script
+// replaces it; reading returns nothing and writes get overwritten until then.
+const IS_PINE_EDITOR_LOADED = `
+  (function() {
+    var m = ${FIND_MONACO};
+    if (!m) return false;
+    var api = window.TradingViewApi;
+    if (!api || typeof api.pineEditorApi !== 'function') return true;
+    return m.editor.getModel().uri.scheme !== 'inmemory';
+  })()
+`;
+
+// The unsaved-changes check and the click share one evaluation so no edit can slip
+// in between. The close button is the last one in the editor's own header.
+const REQUEST_PINE_EDITOR_CLOSE = `
+  (function() {
+    var monaco = document.querySelector('${PINE_MONACO}');
+    if (!monaco) return 'requested';
+    if (monaco.closest('[class*="layout__area--bottom"]')) {
+      var bwb = window.TradingView && window.TradingView.bottomWidgetBar;
+      if (!bwb) return 'no_bottom_bar';
+      if (typeof bwb.hideWidget === 'function') bwb.hideWidget('pine-editor');
+      else if (typeof bwb.close === 'function') bwb.close();
+      else if (typeof bwb.hide === 'function') bwb.hide();
+      return 'requested';
+    }
+    var modified;
+    try { modified = window.TradingViewApi.pineEditorApi().getDialogFacade().isModified(); } catch (e) {}
+    if (modified === true) return 'modified';
+    if (modified !== false) return 'unverifiable';
+    var root = monaco.closest('[data-qa-id="chart-page-grid-area"], [data-qa-id="fixable-curtain-dialog"]');
+    var groups = root ? Array.from(root.querySelectorAll('[class*="header-"] > [class*="buttons-"]'))
+      .filter(function(g) { return !g.closest('[data-qa-id="pine-editor-dialog"]'); }) : [];
+    var button = groups.length === 1 ? groups[0].lastElementChild : null;
+    // Fullscreen and split-view carry a data-qa-id; the close button does not.
+    if (!button || button.tagName !== 'BUTTON' || button.getAttribute('data-qa-id')) return 'no_button';
+    button.click();
+    return 'requested';
+  })()
+`;
+
+const CLOSE_ERRORS = {
+  modified: 'Pine Editor has unsaved changes, so it was not closed (closing would discard them). Save or revert the changes first.',
+  unverifiable: 'Cannot verify whether Pine Editor has unsaved changes (isModified is unavailable), so it was not closed.',
+  no_button: 'Pine Editor close button not found.',
+  no_bottom_bar: 'bottomWidgetBar not available',
+};
+
+function resolveDeps(_deps) {
+  return {
+    evaluate: _deps?.evaluate || evaluate,
+    sleep: _deps?.sleep || (ms => new Promise(r => setTimeout(r, ms))),
+  };
+}
+
+// About 20 seconds: loading the script into a newly opened editor has taken up to 8.
+async function waitFor(expression, { evaluate, sleep }) {
+  for (let i = 0; i < 100; i++) {
+    if (await evaluate(expression)) return true;
+    await sleep(200);
   }
   return false;
+}
+
+/**
+ * Opens the Pine Editor and waits for Monaco to become available.
+ * Returns true if editor is accessible, false on timeout.
+ */
+export async function ensurePineEditorOpen({ _deps } = {}) {
+  const deps = resolveDeps(_deps);
+  if (await deps.evaluate(IS_PINE_EDITOR_LOADED)) return true;
+  await deps.evaluate(REQUEST_PINE_EDITOR_OPEN);
+  return waitFor(IS_PINE_EDITOR_LOADED, deps);
+}
+
+export async function setPineEditorPanel({ action, _deps }) {
+  const deps = resolveDeps(_deps);
+  const wasOpen = await deps.evaluate(IS_PINE_EDITOR_OPEN);
+  const wantOpen = action === 'toggle' ? !wasOpen : action === 'open';
+  if (wantOpen === wasOpen) {
+    return { was_open: wasOpen, performed: wasOpen ? 'already_open' : 'already_closed' };
+  }
+
+  if (wantOpen) {
+    await deps.evaluate(REQUEST_PINE_EDITOR_OPEN);
+    const usable = `${IS_PINE_EDITOR_OPEN.trim()} && ${IS_PINE_EDITOR_LOADED.trim()}`;
+    if (!await waitFor(usable, deps)) throw new Error('Pine Editor did not open.');
+    return { was_open: wasOpen, performed: 'opened' };
+  }
+
+  const status = await deps.evaluate(REQUEST_PINE_EDITOR_CLOSE);
+  if (status !== 'requested') throw new Error(CLOSE_ERRORS[status]);
+  if (!await waitFor(`!${IS_PINE_EDITOR_OPEN.trim()}`, deps)) throw new Error('Pine Editor did not close.');
+  return { was_open: wasOpen, performed: 'closed' };
 }
 
 // ── Pure / offline functions ──

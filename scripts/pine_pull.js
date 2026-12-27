@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Pull current Pine Script source from TradingView editor → scripts/current.pine
 import CDP from 'chrome-remote-interface';
+import { FIND_MONACO } from '../src/core/pine.js';
 import { writeFileSync } from 'fs';
 
 const targets = await (await fetch('http://localhost:9222/json/list')).json();
@@ -10,7 +11,7 @@ const c = await CDP({ host: 'localhost', port: 9222, target: t.id });
 await c.Runtime.enable();
 
 const src = (await c.Runtime.evaluate({
-  expression: '(function(){var c=document.querySelector(".monaco-editor.pine-editor-monaco");if(!c)return null;var el=c;var fk;for(var i=0;i<20;i++){if(!el)break;fk=Object.keys(el).find(function(k){return k.startsWith("__reactFiber$")});if(fk)break;el=el.parentElement}if(!fk)return null;var cur=el[fk];for(var d=0;d<15;d++){if(!cur)break;if(cur.memoizedProps&&cur.memoizedProps.value&&cur.memoizedProps.value.monacoEnv){var env=cur.memoizedProps.value.monacoEnv;if(env.editor&&typeof env.editor.getEditors==="function"){var eds=env.editor.getEditors();if(eds.length>0)return eds[0].getValue()}}cur=cur.return}return null})()',
+  expression: `(function(){var m=${FIND_MONACO};return m?m.editor.getValue():null})()`,
   returnByValue: true,
 })).result?.value;
 
