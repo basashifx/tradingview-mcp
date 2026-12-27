@@ -7,10 +7,10 @@ import { evaluate, evaluateAsync, getClient } from '../connection.js';
 
 // Monaco's overflow-widget holder carries the same classes as the editor and can
 // precede it in the DOM; only the editor itself has data-uri.
-const PINE_MONACO = '.monaco-editor.pine-editor-monaco[data-uri]';
+export const PINE_MONACO = '.monaco-editor.pine-editor-monaco[data-uri]';
 
 // ── Monaco finder (injected into TV page) ──
-const FIND_MONACO = `
+export const FIND_MONACO = `
   (function findMonacoEditor() {
     var container = document.querySelector('${PINE_MONACO}');
     if (!container) return null;

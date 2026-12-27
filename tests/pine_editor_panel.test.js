@@ -5,6 +5,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
+import { readdirSync, readFileSync } from 'node:fs';
 import { ensurePineEditorOpen } from '../src/core/pine.js';
 import { openPanel } from '../src/core/ui.js';
 
@@ -238,6 +239,17 @@ describe('Monaco overflow-widget holder ahead of the editor', () => {
     assert.equal(page.apiOpens, 0);
     assert.equal((await panel(page, 'close')).performed, 'closed');
     assert.deepEqual(page.clicked, ['close']);
+  });
+});
+
+describe('Monaco selector', () => {
+  it('is defined only in src/core/pine.js', () => {
+    const root = new URL('../', import.meta.url);
+    const users = ['src', 'scripts'].flatMap(dir => readdirSync(new URL(`${dir}/`, root), { recursive: true })
+      .filter(name => name.endsWith('.js'))
+      .map(name => `${dir}/${name}`))
+      .filter(path => readFileSync(new URL(path, root), 'utf8').includes('pine-editor-monaco'));
+    assert.deepEqual(users, ['src/core/pine.js']);
   });
 });
 
