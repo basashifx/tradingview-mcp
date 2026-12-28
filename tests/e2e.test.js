@@ -812,13 +812,11 @@ describe('TradingView MCP — Full E2E (70 tools)', () => {
       assert.ok(typeof entries === 'number', 'Console row count returned');
     });
 
-    it('pine_save — Ctrl+S dispatch', async () => {
+    it('pine_save — save button is present', async () => {
       const ready = await ensureEditor();
       if (!ready) return;
-      // Just verify key dispatch doesn't throw
-      await Input.dispatchKeyEvent({ type: 'keyDown', modifiers: 2, key: 's', code: 'KeyS', windowsVirtualKeyCode: 83 });
-      await Input.dispatchKeyEvent({ type: 'keyUp', key: 's', code: 'KeyS' });
-      await sleep(300);
+      // Clicking it would save the user's script
+      assert.ok(await evaluate(`!!document.querySelector('[data-qa-id="pine-script-save-button"]')`), 'Save button found');
     });
 
     it('pine_new — find "New" menu items', async () => {

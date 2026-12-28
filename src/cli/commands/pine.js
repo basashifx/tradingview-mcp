@@ -73,7 +73,7 @@ register('pine', {
       },
     }],
     ['save', {
-      description: 'Save the current Pine Script (Ctrl+S)',
+      description: 'Save the current Pine Script and confirm the new version on the TradingView server. Fails if the save cannot be confirmed. A new script is saved under the default name.',
       handler: () => core.save(),
     }],
     ['new', {

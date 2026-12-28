@@ -47,7 +47,7 @@ Use `study_filter` parameter to target a specific indicator by name substring (e
 3. `pine_get_errors` → read compilation errors
 4. `pine_get_console` → read log.info() output
 5. `pine_get_source` → read current code back (WARNING: can be very large for complex scripts)
-6. `pine_save` → save to TradingView cloud
+6. `pine_save` → save to TradingView cloud (fails unless the server has the new version)
 7. `pine_new` → create blank indicator/strategy/library
 8. `pine_open` → load a saved script by name
 
