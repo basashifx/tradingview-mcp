@@ -3,7 +3,7 @@
  * All functions accept plain options objects and return plain JS objects.
  * They throw on error (callers catch and format).
  */
-import { evaluate, evaluateAsync, getClient } from '../connection.js';
+import { evaluate, getClient } from '../connection.js';
 
 // Monaco's overflow-widget holder carries the same classes as the editor and can
 // precede it in the DOM; only the editor itself has data-uri.
@@ -700,91 +700,72 @@ export async function smartCompile() {
   };
 }
 
-export async function newScript({ type }) {
-  const editorReady = await ensurePineEditorOpen();
-  if (!editorReady) throw new Error('Could not open Pine Editor.');
+const READ_OPEN_SCRIPT = `
+  (function() {
+    var api = window.TradingViewApi;
+    if (!api || typeof api.pineEditorApi !== 'function') return { legacy: true };
+    var facade = api.pineEditorApi().getDialogFacade();
+    var script = facade.getScriptIdVersion();
+    return {
+      id: script ? script.scriptIdPart : null, version: script ? script.version : null,
+      draft: facade.isDraft(), modified: facade.isModified(),
+    };
+  })()
+`;
 
-  const typeMap = { indicator: 'indicator', strategy: 'strategy', library: 'library' };
-  const templates = {
-    indicator: '//@version=6\nindicator("My script")\nplot(close)',
-    strategy: '//@version=6\nstrategy("My strategy", overlay=true)\n',
-    library: '//@version=6\n// @description TODO: add library description here\nlibrary("MyLibrary")\n',
-  };
-
-  const template = templates[type] || templates.indicator;
-
-  // Simply set the source to a new template — this is the most reliable approach
-  const escaped = JSON.stringify(template);
-  const set = await evaluate(`
-    (function() {
-      var m = ${FIND_MONACO};
-      if (!m) return false;
-      m.editor.setValue(${escaped});
-      return true;
-    })()
-  `);
-
-  if (!set) throw new Error('Monaco editor not found. Ensure Pine Editor is open.');
-
-  return { success: true, type, action: 'new_script_created', template: typeMap[type] };
-}
-
-export async function openScript({ name }) {
-  const editorReady = await ensurePineEditorOpen();
-  if (!editorReady) throw new Error('Could not open Pine Editor.');
-
-  const escapedName = JSON.stringify(name.toLowerCase());
-
-  const result = await evaluateAsync(`
-    (function() {
-      var target = ${escapedName};
-      return fetch('https://pine-facade.tradingview.com/pine-facade/list/?filter=saved', { credentials: 'include' })
-        .then(function(r) { return r.json(); })
-        .then(function(scripts) {
-          if (!Array.isArray(scripts)) return {error: 'pine-facade returned unexpected data'};
-          var match = null;
-          for (var i = 0; i < scripts.length; i++) {
-            var sn = (scripts[i].scriptName || '').toLowerCase();
-            var st = (scripts[i].scriptTitle || '').toLowerCase();
-            if (sn === target || st === target) { match = scripts[i]; break; }
-          }
-          if (!match) {
-            for (var j = 0; j < scripts.length; j++) {
-              var sn2 = (scripts[j].scriptName || '').toLowerCase();
-              var st2 = (scripts[j].scriptTitle || '').toLowerCase();
-              if (sn2.indexOf(target) !== -1 || st2.indexOf(target) !== -1) { match = scripts[j]; break; }
-            }
-          }
-          if (!match) return {error: 'Script "' + target + '" not found. Use pine_list_scripts to see available scripts.'};
-
-          var id = match.scriptIdPart;
-          var ver = match.version || 1;
-          return fetch('https://pine-facade.tradingview.com/pine-facade/get/' + id + '/' + ver, { credentials: 'include' })
-            .then(function(r2) { return r2.json(); })
-            .then(function(data) {
-              var source = data.source || '';
-              if (!source) return {error: 'Script source is empty', name: match.scriptName || match.scriptTitle};
-              var m = ${FIND_MONACO};
-              if (m) {
-                m.editor.setValue(source);
-                return {success: true, name: match.scriptName || match.scriptTitle, id: id, lines: source.split('\\n').length};
-              }
-              return {error: 'Monaco editor not found to inject source', name: match.scriptName || match.scriptTitle};
-            });
-        })
-        .catch(function(e) { return {error: e.message}; });
-    })()
-  `);
-
-  if (result?.error) {
-    throw new Error(result.error);
+// Replacing only the editor text would leave the previous script open, and the next save
+// would overwrite it.
+async function switchScript({ call, isOpen, deps }) {
+  await deps.evaluate(`window.TradingViewApi.pineEditorApi().getDialogFacade().${call}.then(function() {})`, { awaitPromise: true });
+  for (let i = 0; i < 50; i++) {
+    if (isOpen(await deps.evaluate(READ_OPEN_SCRIPT)) && await deps.evaluate(IS_PINE_EDITOR_LOADED)) return;
+    await deps.sleep(200);
   }
-
-  return { success: true, name: result.name, script_id: result.id, lines: result.lines, source: 'internal_api', opened: true };
+  throw new Error('Pine Editor did not switch to the requested script.');
 }
 
-export async function listScripts() {
-  const scripts = await evaluateAsync(`
+async function readSwitchableScript(deps) {
+  if (!await ensurePineEditorOpen({ _deps: deps })) throw new Error('Could not open Pine Editor.');
+  const current = await deps.evaluate(READ_OPEN_SCRIPT);
+  if (current.modified) {
+    throw new Error('Pine Editor has unsaved changes, so the script was not switched (switching would discard them). Save or revert the changes first.');
+  }
+  return current;
+}
+
+export async function newScript({ type, _deps }) {
+  if (!['indicator', 'strategy', 'library'].includes(type)) throw new Error(`Unknown script type "${type}". Use indicator, strategy or library.`);
+  const deps = resolveDeps(_deps);
+  const { legacy } = await readSwitchableScript(deps);
+  if (legacy) throw new Error('This TradingView build does not support creating a script from here. Create it in Pine Editor.');
+
+  await switchScript({ call: `openNewScript(${JSON.stringify(type)})`, isOpen: s => s.draft && s.id === null, deps });
+  return { success: true, type, action: 'new_script_created', template: type };
+}
+
+export async function openScript({ name, _deps }) {
+  const deps = resolveDeps(_deps);
+  const { legacy } = await readSwitchableScript(deps);
+  if (legacy) throw new Error('This TradingView build does not support opening a script from here. Open it in Pine Editor.');
+
+  const { scripts, error } = await listScripts({ _deps });
+  if (error) throw new Error(error);
+  const target = name.toLowerCase();
+  const names = (s) => [s.name, s.title || ''].map(n => n.toLowerCase());
+  const match = scripts.find(s => names(s).includes(target)) || scripts.find(s => names(s).some(n => n.includes(target)));
+  if (!match) throw new Error(`Script "${name}" not found. Use pine_list_scripts to see available scripts.`);
+
+  await switchScript({
+    call: `openScript(${JSON.stringify({ scriptIdPart: match.id })})`,
+    isOpen: s => s.id === match.id && s.version === match.version,
+    deps,
+  });
+  const lines = await deps.evaluate(`${FIND_MONACO.trim()}.editor.getModel().getLineCount()`);
+  return { success: true, name: match.name, script_id: match.id, lines, source: 'internal_api', opened: true };
+}
+
+export async function listScripts({ _deps } = {}) {
+  const scripts = await resolveDeps(_deps).evaluate(`
     fetch('https://pine-facade.tradingview.com/pine-facade/list/?filter=saved', { credentials: 'include' })
       .then(function(r) { return r.json(); })
       .then(function(data) {
@@ -802,7 +783,7 @@ export async function listScripts() {
         };
       })
       .catch(function(e) { return {scripts: [], error: e.message}; })
-  `);
+  `, { awaitPromise: true });
 
   return {
     success: true,
