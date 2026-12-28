@@ -19,7 +19,7 @@ register('ohlcv', {
 });
 
 register('values', {
-  description: 'Get current indicator values from data window',
+  description: 'Get the latest bar values of visible indicators',
   handler: () => core.getStudyValues(),
 });
 

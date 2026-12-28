@@ -181,6 +181,12 @@ export async function getOhlcv({ count, summary } = {}) {
   return { success: true, bar_count: data.bars.length, total_available: data.total_bars, source: data.source, bars: data.bars };
 }
 
+// Pine studies carry their encrypted source as an input.
+const isSourceBlob = (id, input) => {
+  const value = input?.v ?? input;
+  return typeof value === 'string' && value.length > (id === 'text' ? 200 : 500);
+};
+
 export async function getIndicator({ entity_id }) {
   const data = await evaluate(`
     (function() {
@@ -198,11 +204,7 @@ export async function getIndicator({ entity_id }) {
 
   let inputs = data?.inputs;
   if (Array.isArray(inputs)) {
-    inputs = inputs.filter(inp => {
-      if (inp.id === 'text' && typeof inp.value === 'string' && inp.value.length > 200) return false;
-      if (typeof inp.value === 'string' && inp.value.length > 500) return false;
-      return true;
-    });
+    inputs = inputs.filter(inp => !isSourceBlob(inp.id, inp.value));
   }
   return { success: true, entity_id, visible: data?.visible, inputs };
 }
@@ -493,46 +495,58 @@ export async function getDepth() {
   return { success: true, bid_levels: data.bids?.length || 0, ask_levels: data.asks?.length || 0, spread: data.spread, bids: data.bids || [], asks: data.asks || [], raw_values: data.raw_values, note: data.note };
 }
 
-export async function getStudyValues() {
-  const data = await evaluate(`
-    (function() {
-      var chart = window.TradingViewApi._activeChartWidgetWV.value()._chartWidget;
-      var model = chart.model();
-      var sources = model.model().dataSources();
-      var results = [];
-      for (var si = 0; si < sources.length; si++) {
-        var s = sources[si];
-        if (!s.metaInfo) continue;
-        try {
-          var meta = s.metaInfo();
-          var name = meta.description || meta.shortDescription || '';
-          if (!name) continue;
-          var values = {};
-          try {
-            var dwv = s.dataWindowView();
-            if (dwv) {
-              var items = dwv.items();
-              if (items) {
-                for (var i = 0; i < items.length; i++) {
-                  var item = items[i];
-                  if (item._value && item._value !== '∅' && item._title) values[item._title] = item._value;
-                }
-              }
-            }
-          } catch(e) {}
-          // Include id + inputs so multiple instances of the same indicator
-          // (e.g. two EMAs with different lengths) are distinguishable (#143).
-          var id = null;
-          try { id = s.id ? s.id() : null; } catch(e) {}
-          var inputs = null;
-          try { var ip = s.inputs ? s.inputs() : null; if (ip && Object.keys(ip).length) inputs = ip; } catch(e) {}
-          if (Object.keys(values).length > 0) results.push({ id: id, name: name, inputs: inputs, values: values });
-        } catch(e) {}
+// Reads the plots from the study's own data rather than its data window view, which
+// follows the crosshair and formats na as '∅'.
+const STUDY_VALUES_JS = `
+  (function() {
+    var sources = ${CHART_API}._chartWidget.model().model().dataSources();
+    var VALUE_PLOTS = ['line', 'shapes', 'chars', 'arrows', 'ohlc_open', 'ohlc_high', 'ohlc_low', 'ohlc_close'];
+    function titleOf(meta, plot) {
+      if (plot.type.indexOf('ohlc_') === 0) {
+        var candle = (meta.ohlcPlots || {})[plot.target];
+        return ((candle && candle.title) || plot.target) + ' ' + plot.type.slice(5);
       }
-      return results;
-    })()
-  `);
-  return { success: true, study_count: data?.length || 0, studies: data || [] };
+      var style = (meta.styles || {})[plot.id];
+      return (style && style.title) || plot.id;
+    }
+    var results = [];
+    for (var si = 0; si < sources.length; si++) {
+      var s = sources[si];
+      if (!s.metaInfo) continue;
+      try {
+        var meta = s.metaInfo();
+        var name = meta.description || meta.shortDescription || '';
+        if (!name || s.properties().visible.value() === false) continue;
+        var raw = s.status();
+        var status = s.isFailed() ? 'error' : raw.type === 2 ? 'ok' : 'calculating';
+        var data = s.data();
+        var row = data.size() > 0 ? data.valueAt(data.lastIndex()) : null;
+        if (status === 'ok' && !row) continue;
+        var values = {};
+        (meta.plots || []).forEach(function(plot, i) {
+          if (!row || VALUE_PLOTS.indexOf(plot.type) === -1) return;
+          var title = titleOf(meta, plot);
+          if (title in values) title += ' [' + plot.id + ']';
+          var v = row[i + 1];
+          values[title] = typeof v === 'number' && isFinite(v) ? v : null;
+        });
+        // id and inputs tell apart multiple instances of the same indicator (#143).
+        var study = { id: s.id(), name: name, status: status, inputs: s.inputs(), values: values };
+        if (status === 'error') study.error = raw.errorDescription || null;
+        results.push(study);
+      } catch(e) {}
+    }
+    return results;
+  })()
+`;
+
+export async function getStudyValues({ _deps } = {}) {
+  const evalFn = _deps?.evaluate || evaluate;
+  const studies = (await evalFn(STUDY_VALUES_JS) || []).map(({ inputs, ...study }) => {
+    const kept = Object.entries(inputs || {}).filter(([id, value]) => !isSourceBlob(id, value));
+    return { ...study, inputs: kept.length ? Object.fromEntries(kept) : null };
+  });
+  return { success: true, study_count: studies.length, studies };
 }
 
 export async function getPineLines({ study_filter, verbose } = {}) {

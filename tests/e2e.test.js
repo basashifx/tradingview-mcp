@@ -22,6 +22,7 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import CDP from 'chrome-remote-interface';
+import { getStudyValues } from '../src/core/data.js';
 
 let client;
 let Runtime;
@@ -418,35 +419,13 @@ describe('TradingView MCP — Full E2E (70 tools)', () => {
       assert.ok(summarySize < 1024, `Summary is ${summarySize} bytes (< 1KB)`);
     });
 
-    it('data_get_study_values — indicator values from data window', async () => {
-      const data = await evaluate(`
-        (function() {
-          var sources = ${CHART_API}._chartWidget.model().model().dataSources();
-          var results = [];
-          for (var i = 0; i < sources.length; i++) {
-            var s = sources[i];
-            if (!s.metaInfo) continue;
-            try {
-              var dwv = s.dataWindowView();
-              if (!dwv) continue;
-              var items = dwv.items();
-              if (!items) continue;
-              var vals = {};
-              for (var j = 0; j < items.length; j++) {
-                if (items[j]._value && items[j]._value !== '∅' && items[j]._title) {
-                  vals[items[j]._title] = items[j]._value;
-                }
-              }
-              if (Object.keys(vals).length > 0) {
-                results.push({ name: s.metaInfo().description, values: vals });
-              }
-            } catch(e) {}
-          }
-          return results;
-        })()
-      `);
-      assert.ok(Array.isArray(data), 'Returns array');
+    it('data_get_study_values — latest bar values', async () => {
+      const { studies } = await getStudyValues({ _deps: { evaluate } });
       // May be empty if no indicators on chart — that's OK
+      for (const study of studies) {
+        assert.ok(['ok', 'calculating', 'error'].includes(study.status), `${study.name}: ${study.status}`);
+        assert.ok(Object.values(study.values).every(v => v === null || typeof v === 'number'), 'Values are numbers or null');
+      }
     });
 
     it('data_get_indicator — study info and inputs', async () => {
@@ -1468,35 +1447,12 @@ val = array.get(a, 5)`;
       assert.ok(size < 500, `quote_get output is ${size} bytes (< 500)`);
     });
 
-    it('data_get_study_values output < 2KB', async () => {
-      const data = await evaluate(`
-        (function() {
-          var sources = ${CHART_API}._chartWidget.model().model().dataSources();
-          var results = [];
-          for (var i = 0; i < sources.length; i++) {
-            var s = sources[i];
-            if (!s.metaInfo) continue;
-            try {
-              var dwv = s.dataWindowView();
-              if (!dwv) continue;
-              var items = dwv.items();
-              if (!items) continue;
-              var vals = {};
-              for (var j = 0; j < items.length; j++) {
-                if (items[j]._value && items[j]._value !== '∅' && items[j]._title) {
-                  vals[items[j]._title] = items[j]._value;
-                }
-              }
-              if (Object.keys(vals).length > 0) {
-                results.push({ name: s.metaInfo().description, values: vals });
-              }
-            } catch(e) {}
-          }
-          return results;
-        })()
-      `);
-      const size = JSON.stringify({ success: true, studies: data }, null, 2).length;
-      assert.ok(size < 2048, `data_get_study_values output is ${size} bytes (< 2KB)`);
+    it('data_get_study_values output < 10KB per study', async () => {
+      const { studies } = await getStudyValues({ _deps: { evaluate } });
+      for (const study of studies) {
+        const size = JSON.stringify(study, null, 2).length;
+        assert.ok(size < 10240, `${study.name} is ${size} bytes (< 10KB)`);
+      }
     });
 
     it('pine lines compact < 4KB per study', async () => {

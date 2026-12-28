@@ -101,7 +101,7 @@ These tools can return large payloads. Follow these rules to avoid context bloat
 | Tool | Typical Output |
 |------|---------------|
 | `quote_get` | ~200 bytes |
-| `data_get_study_values` | ~500 bytes (all indicators) |
+| `data_get_study_values` | ~1-6 KB per study (every plot, plus inputs) |
 | `data_get_pine_lines` | ~1-3 KB per study (deduplicated levels) |
 | `data_get_pine_labels` | ~2-5 KB per study (capped at 50) |
 | `data_get_pine_tables` | ~1-4 KB per study (formatted rows) |
