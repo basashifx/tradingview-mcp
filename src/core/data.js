@@ -542,7 +542,7 @@ const STUDY_VALUES_JS = `
 
 export async function getStudyValues({ _deps } = {}) {
   const evalFn = _deps?.evaluate || evaluate;
-  const studies = (await evalFn(STUDY_VALUES_JS) || []).map(({ inputs, ...study }) => {
+  const studies = (await evalFn(STUDY_VALUES_JS)).map(({ inputs, ...study }) => {
     const kept = Object.entries(inputs || {}).filter(([id, value]) => !isSourceBlob(id, value));
     return { ...study, inputs: kept.length ? Object.fromEntries(kept) : null };
   });
