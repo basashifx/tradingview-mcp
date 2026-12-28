@@ -77,14 +77,14 @@ register('pine', {
       handler: () => core.save(),
     }],
     ['new', {
-      description: 'Create a new blank Pine Script (indicator, strategy, library)',
+      description: 'Open a new blank Pine Script (indicator, strategy, library). Fails if the editor has unsaved changes.',
       handler: (opts, positionals) => {
         const type = positionals[0] || 'indicator';
         return core.newScript({ type });
       },
     }],
     ['open', {
-      description: 'Open a saved Pine Script by name',
+      description: 'Open a saved Pine Script by name. Fails if the editor has unsaved changes.',
       handler: (opts, positionals) => {
         if (!positionals[0]) throw new Error('Script name required. Usage: tv pine open "My Script"');
         return core.openScript({ name: positionals.join(' ') });

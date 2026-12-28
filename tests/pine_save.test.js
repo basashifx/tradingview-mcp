@@ -140,6 +140,12 @@ describe('save()', () => {
     assert.equal(page.clicks, 0);
   });
 
+  it('does not click when a name dialog opens during the lookup', async () => {
+    const page = fakePage({ onList: (p) => { p.dialogOpen = true; } });
+    await assert.rejects(() => run(page), /dialog is already open/);
+    assert.equal(page.clicks, 0);
+  });
+
   it('leaves alone a name dialog that opens while saving an existing script', async () => {
     const page = fakePage({ serverDelay: 2, onList: (p) => { if (p.clicks && !p.opened) p.dialogOpen = p.opened = true; } });
     assert.equal((await run(page)).action, 'saved');
@@ -165,6 +171,22 @@ describe('save() without unsaved changes', () => {
   it('saves an edit made while the saved version was being looked up', async () => {
     const page = fakePage({ modified: false, onList: (p) => { if (!p.clicks) { p.modified = true; p.source = 'edited'; } } });
     assert.equal((await run(page)).action, 'saved');
+  });
+
+  it('compares with a version saved while the lookup was running', async () => {
+    let lists = 0;
+    const page = fakePage({ modified: true, onList: (p) => {
+      if (++lists === 2) p.saved = { version: '10.0', source: 'new' };
+    } });
+    const { evaluate } = page.deps;
+    page.deps.evaluate = async (expr, opts) => {
+      const value = await evaluate(expr, opts);
+      if (lists === 1) page.modified = false;
+      return value;
+    };
+    const result = await run(page);
+    assert.equal(result.action, 'already_saved');
+    assert.equal(result.version, '10.0');
   });
 
   it('throws when the server has different content', async () => {

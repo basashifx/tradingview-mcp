@@ -545,11 +545,12 @@ export async function save({ _deps } = {}) {
     if (state.dialog) throw new Error(DIALOG_OPEN);
     if (state.id !== id) throw new Error('Another script was opened in Pine Editor while saving. Nothing was saved.');
     if (!state.ready) throw new Error(SAVE_BUTTON_MISSING);
-    if (!before) throw new Error('The open script is not one of your saved scripts and has no edits. Nothing was saved.');
-    if (!sameSource(await evaluateAsync(savedSource(id, before.version)), state.source)) {
-      throw new Error(`Pine Editor reports no unsaved changes, but its content differs from the latest saved version (${before.version}). Nothing was saved. The editor may show an older version, or the page may be stale. Keep a copy with pine_get_source before reloading the page.`);
+    const latest = id ? await evaluateAsync(latestSavedVersion(id)) : null;
+    if (!latest) throw new Error('The open script is not one of your saved scripts and has no edits. Nothing was saved.');
+    if (!sameSource(await evaluateAsync(savedSource(id, latest.version)), state.source)) {
+      throw new Error(`Pine Editor reports no unsaved changes, but its content differs from the latest saved version (${latest.version}). Nothing was saved. The editor may show an older version, or the page may be stale. Keep a copy with pine_get_source before reloading the page.`);
     }
-    return { success: true, action: 'already_saved', script_id: id, name: before.name, version: before.version };
+    return { success: true, action: 'already_saved', script_id: id, name: latest.name, version: latest.version };
   }
 
   let named = false;
@@ -707,21 +708,26 @@ export async function smartCompile() {
 
 const READ_OPEN_SCRIPT = `
   (function() {
-    var api = window.TradingViewApi;
-    if (!api || typeof api.pineEditorApi !== 'function') return { legacy: true };
-    var facade = api.pineEditorApi().getDialogFacade();
+    var facade = window.TradingViewApi.pineEditorApi().getDialogFacade();
     var script = facade.getScriptIdVersion();
-    return {
-      id: script ? script.scriptIdPart : null, version: script ? script.version : null,
-      draft: facade.isDraft(), modified: facade.isModified(),
-    };
+    return { id: script ? script.scriptIdPart : null, version: script ? script.version : null, draft: facade.isDraft() };
   })()
 `;
 
 // Replacing only the editor text would leave the previous script open, and the next save
-// would overwrite it.
+// would overwrite it. The unsaved-changes check and the switch share one evaluation so no
+// edit can slip in between.
 async function switchScript({ call, isOpen, deps }) {
-  await deps.evaluate(`window.TradingViewApi.pineEditorApi().getDialogFacade().${call}.then(function() {})`, { awaitPromise: true });
+  const status = await deps.evaluate(`
+    (function() {
+      var api = window.TradingViewApi;
+      if (!api || typeof api.pineEditorApi !== 'function') return 'legacy';
+      var facade = api.pineEditorApi().getDialogFacade();
+      if (facade.isModified()) return 'modified';
+      return facade.${call}.then(function() { return 'requested'; });
+    })()
+  `, { awaitPromise: true });
+  if (status !== 'requested') throw new Error(SWITCH_ERRORS[status]);
   for (let i = 0; i < 50; i++) {
     if (isOpen(await deps.evaluate(READ_OPEN_SCRIPT)) && await deps.evaluate(IS_PINE_EDITOR_LOADED)) return;
     await deps.sleep(200);
@@ -729,20 +735,15 @@ async function switchScript({ call, isOpen, deps }) {
   throw new Error('Pine Editor did not switch to the requested script.');
 }
 
-async function readSwitchableScript(deps) {
-  if (!await ensurePineEditorOpen({ _deps: deps })) throw new Error('Could not open Pine Editor.');
-  const current = await deps.evaluate(READ_OPEN_SCRIPT);
-  if (current.modified) {
-    throw new Error('Pine Editor has unsaved changes, so the script was not switched (switching would discard them). Save or revert the changes first.');
-  }
-  return current;
-}
+const SWITCH_ERRORS = {
+  legacy: 'This TradingView build does not support switching scripts from here. Use Pine Editor directly.',
+  modified: 'Pine Editor has unsaved changes, so the script was not switched (switching would discard them). Save or revert the changes first.',
+};
 
 export async function newScript({ type, _deps }) {
   if (!['indicator', 'strategy', 'library'].includes(type)) throw new Error(`Unknown script type "${type}". Use indicator, strategy or library.`);
   const deps = resolveDeps(_deps);
-  const { legacy } = await readSwitchableScript(deps);
-  if (legacy) throw new Error('This TradingView build does not support creating a script from here. Create it in Pine Editor.');
+  if (!await ensurePineEditorOpen({ _deps })) throw new Error('Could not open Pine Editor.');
 
   await switchScript({ call: `openNewScript(${JSON.stringify(type)})`, isOpen: s => s.draft && s.id === null, deps });
   return { success: true, type, action: 'new_script_created', template: type };
@@ -750,8 +751,7 @@ export async function newScript({ type, _deps }) {
 
 export async function openScript({ name, _deps }) {
   const deps = resolveDeps(_deps);
-  const { legacy } = await readSwitchableScript(deps);
-  if (legacy) throw new Error('This TradingView build does not support opening a script from here. Open it in Pine Editor.');
+  if (!await ensurePineEditorOpen({ _deps })) throw new Error('Could not open Pine Editor.');
 
   const { scripts, error } = await listScripts({ _deps });
   if (error) throw new Error(error);
