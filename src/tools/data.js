@@ -79,7 +79,7 @@ export function registerDataTools(server) {
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 
-  server.tool('data_get_study_values', 'Get current indicator values from the data window for all visible studies (RSI, MACD, Bollinger Bands, EMAs, custom indicators with plot()).', {}, async () => {
+  server.tool('data_get_study_values', 'Get the latest bar\'s plot values for all visible studies (RSI, MACD, Bollinger Bands, EMAs, custom indicators with plot()). Values are raw numbers; na is null. Check status: "error" and "calculating" studies may have missing or outdated values.', {}, async () => {
     try { return jsonResult(await core.getStudyValues()); }
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });

@@ -3,7 +3,7 @@
  * All functions accept plain options objects and return plain JS objects.
  * They throw on error (callers catch and format).
  */
-import { evaluate, evaluateAsync, getClient } from '../connection.js';
+import { evaluate, getClient } from '../connection.js';
 
 // Monaco's overflow-widget holder carries the same classes as the editor and can
 // precede it in the DOM; only the editor itself has data-uri.
@@ -119,6 +119,7 @@ function resolveDeps(_deps) {
   return {
     evaluate: _deps?.evaluate || evaluate,
     sleep: _deps?.sleep || (ms => new Promise(r => setTimeout(r, ms))),
+    now: _deps?.now || Date.now,
   };
 }
 
@@ -434,36 +435,146 @@ export async function getErrors() {
   };
 }
 
-export async function save() {
-  const editorReady = await ensurePineEditorOpen();
-  if (!editorReady) throw new Error('Could not open Pine Editor.');
+const NAME_DIALOG = '[data-name="rename-dialog"]';
+const SAVE_BUTTON = '[data-qa-id="pine-script-save-button"]';
+const SAVE_BUTTON_MISSING = 'Pine Editor save button not found. Nothing was saved.';
+const DIALOG_OPEN = 'A script name dialog is already open in Pine Editor. Close it first. Nothing was saved.';
+const SAVE_TIMEOUT_SECONDS = 30;
 
-  const c = await getClient();
-  await c.Input.dispatchKeyEvent({ type: 'keyDown', modifiers: 2, key: 's', code: 'KeyS', windowsVirtualKeyCode: 83 });
+const READ_SAVE_STATE = `
+  (function() {
+    var api = window.TradingViewApi;
+    if (!api || typeof api.pineEditorApi !== 'function') return { legacy: true };
+    var facade = api.pineEditorApi().getDialogFacade();
+    if (!facade) return { ready: false };
+    var script = facade.getScriptIdVersion();
+    var m = ${FIND_MONACO};
+    return {
+      ready: !!m && !!document.querySelector('${SAVE_BUTTON}'),
+      id: script ? script.scriptIdPart : null,
+      needsSave: facade.isModified() || facade.isDraft(),
+      source: m ? m.editor.getValue() : null,
+      dialog: !!document.querySelector('${NAME_DIALOG}'),
+    };
+  })()
+`;
+
+// Checking the state and clicking share one evaluation so no edit or script switch can
+// slip in between.
+const clickSave = (id) => `
+  (function() {
+    var state = ${READ_SAVE_STATE};
+    state.clicked = state.ready && !state.dialog && state.needsSave && state.id === ${JSON.stringify(id)};
+    if (state.clicked) document.querySelector('${SAVE_BUTTON}').click();
+    return state;
+  })()
+`;
+
+const CONFIRM_NAME_DIALOG = `
+  (function() {
+    var button = document.querySelector('${NAME_DIALOG} [data-qa-id="save-btn"]');
+    if (!button || button.disabled) return false;
+    button.click();
+    return true;
+  })()
+`;
+
+const PINE_FACADE_FETCH = `
+  function get(path) {
+    return fetch('https://pine-facade.tradingview.com/pine-facade/' + path, { credentials: 'include', signal: AbortSignal.timeout(20000) })
+      .then(function(r) {
+        if (!r.ok) throw new Error('pine-facade returned ' + r.status);
+        return r.json();
+      });
+  }
+`;
+
+const latestSavedVersion = (id) => `
+  (function() {
+    ${PINE_FACADE_FETCH}
+    return get('list/?filter=saved').then(function(scripts) {
+      var s = scripts.find(function(x) { return x.scriptIdPart === ${JSON.stringify(id)}; });
+      return s ? { version: s.version, name: s.scriptName } : null;
+    });
+  })()
+`;
+
+const savedSource = (id, version) => `
+  (function() {
+    ${PINE_FACADE_FETCH}
+    return get(${JSON.stringify(`get/${id}/${version}`)}).then(function(data) { return data.source; });
+  })()
+`;
+
+// pine-facade stores sources with CRLF line endings.
+const sameSource = (a, b) => a.replace(/\r\n/g, '\n') === b.replace(/\r\n/g, '\n');
+
+async function sendSaveShortcut(deps) {
+  const isMac = await deps.evaluate('/^Mac/.test(navigator.platform)');
+  const c = await deps.getClient();
+  await c.Input.dispatchKeyEvent({ type: 'keyDown', modifiers: isMac ? 4 : 2, key: 's', code: 'KeyS', windowsVirtualKeyCode: 83 });
   await c.Input.dispatchKeyEvent({ type: 'keyUp', key: 's', code: 'KeyS' });
-  await new Promise(r => setTimeout(r, 800));
+}
 
-  // Handle "Save Script" name dialog that appears for new/unsaved scripts
-  const dialogHandled = await evaluate(`
-    (function() {
-      var saveBtn = null;
-      var btns = document.querySelectorAll('button');
-      for (var i = 0; i < btns.length; i++) {
-        var text = btns[i].textContent.trim();
-        if (text === 'Save' && btns[i].offsetParent !== null) {
-          // Check if it's in a dialog (not the Pine Editor save button)
-          var parent = btns[i].closest('[class*="dialog"], [class*="modal"], [class*="popup"], [role="dialog"]');
-          if (parent) { saveBtn = btns[i]; break; }
-        }
-      }
-      if (saveBtn) { saveBtn.click(); return true; }
-      return false;
-    })()
-  `);
+/**
+ * Saves the script and waits until pine-facade holds it. The editor can show "Saved"
+ * when nothing reached the server, so its own state is never taken as proof.
+ */
+export async function save({ _deps } = {}) {
+  const deps = { ...resolveDeps(_deps), getClient: _deps?.getClient || getClient };
+  const evaluateAsync = (expression) => deps.evaluate(expression, { awaitPromise: true });
+  if (!await ensurePineEditorOpen({ _deps: deps })) throw new Error('Could not open Pine Editor.');
 
-  if (dialogHandled) await new Promise(r => setTimeout(r, 500));
+  let state = await deps.evaluate(READ_SAVE_STATE);
+  if (state.legacy) {
+    await sendSaveShortcut(deps);
+    throw new Error('Sent the save shortcut, but this TradingView build does not expose the open script, so the save could not be confirmed. Check it with pine_list_scripts.');
+  }
+  if (state.dialog) throw new Error(DIALOG_OPEN);
+  // The button leaves the DOM while the editor is compiling, saving or switching scripts.
+  if (!state.ready) {
+    await waitFor(`(${READ_SAVE_STATE.trim()}).ready === true`, deps);
+    state = await deps.evaluate(READ_SAVE_STATE);
+    if (!state.ready) throw new Error(SAVE_BUTTON_MISSING);
+  }
 
-  return { success: true, action: dialogHandled ? 'saved_with_dialog' : 'Ctrl+S_dispatched' };
+  const { id } = state;
+  const before = id ? await evaluateAsync(latestSavedVersion(id)) : null;
+  state = await deps.evaluate(clickSave(id));
+  if (!state.clicked) {
+    if (state.dialog) throw new Error(DIALOG_OPEN);
+    if (state.id !== id) throw new Error('Another script was opened in Pine Editor while saving. Nothing was saved.');
+    if (!state.ready) throw new Error(SAVE_BUTTON_MISSING);
+    const latest = id ? await evaluateAsync(latestSavedVersion(id)) : null;
+    if (!latest) throw new Error('The open script is not one of your saved scripts and has no edits. Nothing was saved.');
+    if (!sameSource(await evaluateAsync(savedSource(id, latest.version)), state.source)) {
+      throw new Error(`Pine Editor reports no unsaved changes, but its content differs from the latest saved version (${latest.version}). Nothing was saved. The editor may show an older version, or the page may be stale. Keep a copy with pine_get_source before reloading the page.`);
+    }
+    return { success: true, action: 'already_saved', script_id: id, name: latest.name, version: latest.version };
+  }
+
+  let named = false;
+  let lastError = null;
+  const deadline = deps.now() + SAVE_TIMEOUT_SECONDS * 1000;
+  while (deps.now() < deadline) {
+    await deps.sleep(1000);
+    if (!before && !named) named = await deps.evaluate(CONFIRM_NAME_DIALOG);
+    try {
+      const { id: savedId } = await deps.evaluate(READ_SAVE_STATE);
+      if (!savedId || (before && savedId !== id)) continue;
+      const saved = await evaluateAsync(latestSavedVersion(savedId));
+      lastError = null;
+      if (!saved || (before && !(Number(saved.version) > Number(before.version)))) continue;
+      if (!sameSource(await evaluateAsync(savedSource(savedId, saved.version)), state.source)) continue;
+      return {
+        success: true, action: before ? 'saved' : 'saved_new', script_id: savedId, name: saved.name,
+        version: saved.version, previous_version: before?.version ?? null,
+      };
+    } catch (err) {
+      lastError = err.message;
+    }
+  }
+  throw new Error(`Clicked save, but the script did not appear on the TradingView server within ${SAVE_TIMEOUT_SECONDS} seconds${lastError ? ` (last error: ${lastError})` : ''}. Check it with pine_list_scripts. If it was not saved, keep a copy with pine_get_source before reloading the page.`);
 }
 
 export async function getConsole() {
@@ -595,91 +706,71 @@ export async function smartCompile() {
   };
 }
 
-export async function newScript({ type }) {
-  const editorReady = await ensurePineEditorOpen();
-  if (!editorReady) throw new Error('Could not open Pine Editor.');
+const READ_OPEN_SCRIPT = `
+  (function() {
+    var facade = window.TradingViewApi.pineEditorApi().getDialogFacade();
+    var script = facade.getScriptIdVersion();
+    return { id: script ? script.scriptIdPart : null, version: script ? script.version : null, draft: facade.isDraft() };
+  })()
+`;
 
-  const typeMap = { indicator: 'indicator', strategy: 'strategy', library: 'library' };
-  const templates = {
-    indicator: '//@version=6\nindicator("My script")\nplot(close)',
-    strategy: '//@version=6\nstrategy("My strategy", overlay=true)\n',
-    library: '//@version=6\n// @description TODO: add library description here\nlibrary("MyLibrary")\n',
-  };
-
-  const template = templates[type] || templates.indicator;
-
-  // Simply set the source to a new template — this is the most reliable approach
-  const escaped = JSON.stringify(template);
-  const set = await evaluate(`
+// Replacing only the editor text would leave the previous script open, and the next save
+// would overwrite it. The unsaved-changes check and the switch share one evaluation so no
+// edit can slip in between.
+async function switchScript({ call, isOpen, deps }) {
+  const status = await deps.evaluate(`
     (function() {
-      var m = ${FIND_MONACO};
-      if (!m) return false;
-      m.editor.setValue(${escaped});
-      return true;
+      var api = window.TradingViewApi;
+      if (!api || typeof api.pineEditorApi !== 'function') return 'legacy';
+      var facade = api.pineEditorApi().getDialogFacade();
+      if (facade.isModified()) return 'modified';
+      return facade.${call}.then(function() { return 'requested'; });
     })()
-  `);
-
-  if (!set) throw new Error('Monaco editor not found. Ensure Pine Editor is open.');
-
-  return { success: true, type, action: 'new_script_created', template: typeMap[type] };
-}
-
-export async function openScript({ name }) {
-  const editorReady = await ensurePineEditorOpen();
-  if (!editorReady) throw new Error('Could not open Pine Editor.');
-
-  const escapedName = JSON.stringify(name.toLowerCase());
-
-  const result = await evaluateAsync(`
-    (function() {
-      var target = ${escapedName};
-      return fetch('https://pine-facade.tradingview.com/pine-facade/list/?filter=saved', { credentials: 'include' })
-        .then(function(r) { return r.json(); })
-        .then(function(scripts) {
-          if (!Array.isArray(scripts)) return {error: 'pine-facade returned unexpected data'};
-          var match = null;
-          for (var i = 0; i < scripts.length; i++) {
-            var sn = (scripts[i].scriptName || '').toLowerCase();
-            var st = (scripts[i].scriptTitle || '').toLowerCase();
-            if (sn === target || st === target) { match = scripts[i]; break; }
-          }
-          if (!match) {
-            for (var j = 0; j < scripts.length; j++) {
-              var sn2 = (scripts[j].scriptName || '').toLowerCase();
-              var st2 = (scripts[j].scriptTitle || '').toLowerCase();
-              if (sn2.indexOf(target) !== -1 || st2.indexOf(target) !== -1) { match = scripts[j]; break; }
-            }
-          }
-          if (!match) return {error: 'Script "' + target + '" not found. Use pine_list_scripts to see available scripts.'};
-
-          var id = match.scriptIdPart;
-          var ver = match.version || 1;
-          return fetch('https://pine-facade.tradingview.com/pine-facade/get/' + id + '/' + ver, { credentials: 'include' })
-            .then(function(r2) { return r2.json(); })
-            .then(function(data) {
-              var source = data.source || '';
-              if (!source) return {error: 'Script source is empty', name: match.scriptName || match.scriptTitle};
-              var m = ${FIND_MONACO};
-              if (m) {
-                m.editor.setValue(source);
-                return {success: true, name: match.scriptName || match.scriptTitle, id: id, lines: source.split('\\n').length};
-              }
-              return {error: 'Monaco editor not found to inject source', name: match.scriptName || match.scriptTitle};
-            });
-        })
-        .catch(function(e) { return {error: e.message}; });
-    })()
-  `);
-
-  if (result?.error) {
-    throw new Error(result.error);
+  `, { awaitPromise: true });
+  if (status !== 'requested') throw new Error(SWITCH_ERRORS[status]);
+  for (let i = 0; i < 50; i++) {
+    if (isOpen(await deps.evaluate(READ_OPEN_SCRIPT)) && await deps.evaluate(IS_PINE_EDITOR_LOADED)) return;
+    await deps.sleep(200);
   }
-
-  return { success: true, name: result.name, script_id: result.id, lines: result.lines, source: 'internal_api', opened: true };
+  throw new Error('Pine Editor did not switch to the requested script.');
 }
 
-export async function listScripts() {
-  const scripts = await evaluateAsync(`
+const SWITCH_ERRORS = {
+  legacy: 'This TradingView build does not support switching scripts from here. Use Pine Editor directly.',
+  modified: 'Pine Editor has unsaved changes, so the script was not switched (switching would discard them). Save or revert the changes first.',
+};
+
+export async function newScript({ type, _deps }) {
+  if (!['indicator', 'strategy', 'library'].includes(type)) throw new Error(`Unknown script type "${type}". Use indicator, strategy or library.`);
+  const deps = resolveDeps(_deps);
+  if (!await ensurePineEditorOpen({ _deps })) throw new Error('Could not open Pine Editor.');
+
+  await switchScript({ call: `openNewScript(${JSON.stringify(type)})`, isOpen: s => s.draft && s.id === null, deps });
+  return { success: true, type, action: 'new_script_created', template: type };
+}
+
+export async function openScript({ name, _deps }) {
+  const deps = resolveDeps(_deps);
+  if (!await ensurePineEditorOpen({ _deps })) throw new Error('Could not open Pine Editor.');
+
+  const { scripts, error } = await listScripts({ _deps });
+  if (error) throw new Error(error);
+  const target = name.toLowerCase();
+  const names = (s) => [s.name, s.title || ''].map(n => n.toLowerCase());
+  const match = scripts.find(s => names(s).includes(target)) || scripts.find(s => names(s).some(n => n.includes(target)));
+  if (!match) throw new Error(`Script "${name}" not found. Use pine_list_scripts to see available scripts.`);
+
+  await switchScript({
+    call: `openScript(${JSON.stringify({ scriptIdPart: match.id })})`,
+    isOpen: s => s.id === match.id && s.version === match.version,
+    deps,
+  });
+  const lines = await deps.evaluate(`${FIND_MONACO.trim()}.editor.getModel().getLineCount()`);
+  return { success: true, name: match.name, script_id: match.id, lines, source: 'internal_api', opened: true };
+}
+
+export async function listScripts({ _deps } = {}) {
+  const scripts = await resolveDeps(_deps).evaluate(`
     fetch('https://pine-facade.tradingview.com/pine-facade/list/?filter=saved', { credentials: 'include' })
       .then(function(r) { return r.json(); })
       .then(function(data) {
@@ -697,7 +788,7 @@ export async function listScripts() {
         };
       })
       .catch(function(e) { return {scripts: [], error: e.message}; })
-  `);
+  `, { awaitPromise: true });
 
   return {
     success: true,

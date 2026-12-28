@@ -47,9 +47,9 @@ Use `study_filter` parameter to target a specific indicator by name substring (e
 3. `pine_get_errors` → read compilation errors
 4. `pine_get_console` → read log.info() output
 5. `pine_get_source` → read current code back (WARNING: can be very large for complex scripts)
-6. `pine_save` → save to TradingView cloud
-7. `pine_new` → create blank indicator/strategy/library
-8. `pine_open` → load a saved script by name
+6. `pine_save` → save to TradingView cloud (fails unless the server has the content; `already_saved` means there was nothing new to save)
+7. `pine_new` → open a new blank indicator/strategy/library (fails if there are unsaved changes)
+8. `pine_open` → open a saved script by name (fails if there are unsaved changes)
 
 ### "Practice trading with replay"
 1. `replay_start` with `date: "2025-03-01"` → enter replay mode
@@ -101,7 +101,7 @@ These tools can return large payloads. Follow these rules to avoid context bloat
 | Tool | Typical Output |
 |------|---------------|
 | `quote_get` | ~200 bytes |
-| `data_get_study_values` | ~500 bytes (all indicators) |
+| `data_get_study_values` | ~1-6 KB per study (every plot, plus inputs) |
 | `data_get_pine_lines` | ~1-3 KB per study (deduplicated levels) |
 | `data_get_pine_labels` | ~2-5 KB per study (capped at 50) |
 | `data_get_pine_tables` | ~1-4 KB per study (formatted rows) |
