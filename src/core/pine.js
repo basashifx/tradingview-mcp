@@ -335,9 +335,8 @@ export async function check({ source }) {
 
 // ── Functions requiring TradingView connection ──
 
-export async function getSource({ _deps } = {}) {
-  const { evaluate } = resolveDeps(_deps);
-  const editorReady = await ensurePineEditorOpen({ _deps });
+export async function getSource() {
+  const editorReady = await ensurePineEditorOpen();
   if (!editorReady) throw new Error('Could not open Pine Editor or Monaco not found in React fiber tree.');
 
   const source = await evaluate(`
@@ -437,6 +436,10 @@ export async function getErrors() {
 }
 
 const NAME_DIALOG = '[data-name="rename-dialog"]';
+const SAVE_BUTTON = '[data-qa-id="pine-script-save-button"]';
+const SAVE_BUTTON_MISSING = 'Pine Editor save button not found. Nothing was saved.';
+const DIALOG_OPEN = 'A script name dialog is already open in Pine Editor. Close it first. Nothing was saved.';
+const SAVE_TIMEOUT_SECONDS = 30;
 
 const READ_SAVE_STATE = `
   (function() {
@@ -445,24 +448,25 @@ const READ_SAVE_STATE = `
     var facade = api.pineEditorApi().getDialogFacade();
     if (!facade) return { ready: false };
     var script = facade.getScriptIdVersion();
+    var m = ${FIND_MONACO};
     return {
-      ready: !!document.querySelector('[data-qa-id="pine-script-save-button"]'),
+      ready: !!m && !!document.querySelector('${SAVE_BUTTON}'),
       id: script ? script.scriptIdPart : null,
-      pending: facade.isModified() || facade.isDraft(),
+      needsSave: facade.isModified() || facade.isDraft(),
+      source: m ? m.editor.getValue() : null,
       dialog: !!document.querySelector('${NAME_DIALOG}'),
     };
   })()
 `;
 
-// Reading the source and clicking share one evaluation so no edit can slip in between.
-const CLICK_SAVE = `
+// Checking the state and clicking share one evaluation so no edit or script switch can
+// slip in between.
+const clickSave = (id) => `
   (function() {
-    var m = ${FIND_MONACO};
-    var button = document.querySelector('[data-qa-id="pine-script-save-button"]');
-    if (!m || !button) return null;
-    var source = m.editor.getValue();
-    button.click();
-    return { source: source };
+    var state = ${READ_SAVE_STATE};
+    state.clicked = state.ready && !state.dialog && state.needsSave && state.id === ${JSON.stringify(id)};
+    if (state.clicked) document.querySelector('${SAVE_BUTTON}').click();
+    return state;
   })()
 `;
 
@@ -518,7 +522,7 @@ async function sendSaveShortcut(deps) {
  */
 export async function save({ _deps } = {}) {
   const deps = { ...resolveDeps(_deps), getClient: _deps?.getClient || getClient };
-  const page = (expression) => deps.evaluate(expression, { awaitPromise: true });
+  const evaluateAsync = (expression) => deps.evaluate(expression, { awaitPromise: true });
   if (!await ensurePineEditorOpen({ _deps: deps })) throw new Error('Could not open Pine Editor.');
 
   let state = await deps.evaluate(READ_SAVE_STATE);
@@ -526,49 +530,50 @@ export async function save({ _deps } = {}) {
     await sendSaveShortcut(deps);
     throw new Error('Sent the save shortcut, but this TradingView build does not expose the open script, so the save could not be confirmed. Check it with pine_list_scripts.');
   }
-  if (state.dialog) throw new Error('A script name dialog is already open in Pine Editor. Close it first. Nothing was saved.');
+  if (state.dialog) throw new Error(DIALOG_OPEN);
   // The button leaves the DOM while the editor is compiling, saving or switching scripts.
   if (!state.ready) {
     await waitFor(`(${READ_SAVE_STATE.trim()}).ready === true`, deps);
     state = await deps.evaluate(READ_SAVE_STATE);
-    if (!state.ready) throw new Error('Pine Editor save button not found. Nothing was saved.');
+    if (!state.ready) throw new Error(SAVE_BUTTON_MISSING);
   }
-  const before = state.id ? await page(latestSavedVersion(state.id)) : null;
 
-  if (!state.pending) {
-    const { source } = await getSource({ _deps: deps });
+  const { id } = state;
+  const before = id ? await evaluateAsync(latestSavedVersion(id)) : null;
+  state = await deps.evaluate(clickSave(id));
+  if (!state.clicked) {
+    if (state.dialog) throw new Error(DIALOG_OPEN);
+    if (state.id !== id) throw new Error('Another script was opened in Pine Editor while saving. Nothing was saved.');
+    if (!state.ready) throw new Error(SAVE_BUTTON_MISSING);
     if (!before) throw new Error('The open script is not one of your saved scripts and has no edits. Nothing was saved.');
-    if (!sameSource(await page(savedSource(state.id, before.version)), source)) {
-      throw new Error(`Pine Editor reports no unsaved changes, but its content differs from the latest saved version (${before.version}). Nothing was saved. The editor may show an older version, or the page may be stale; reload the page and write the source again.`);
+    if (!sameSource(await evaluateAsync(savedSource(id, before.version)), state.source)) {
+      throw new Error(`Pine Editor reports no unsaved changes, but its content differs from the latest saved version (${before.version}). Nothing was saved. The editor may show an older version, or the page may be stale. Keep a copy with pine_get_source before reloading the page.`);
     }
-    return { success: true, action: 'already_saved', script_id: state.id, name: before.name, version: before.version };
+    return { success: true, action: 'already_saved', script_id: id, name: before.name, version: before.version };
   }
-
-  const clicked = await deps.evaluate(CLICK_SAVE);
-  if (!clicked) throw new Error('Pine Editor save button not found. Nothing was saved.');
 
   let named = false;
   let lastError = null;
-  const deadline = deps.now() + 30000;
+  const deadline = deps.now() + SAVE_TIMEOUT_SECONDS * 1000;
   while (deps.now() < deadline) {
     await deps.sleep(1000);
-    if (!named) named = await deps.evaluate(CONFIRM_NAME_DIALOG);
+    if (!before && !named) named = await deps.evaluate(CONFIRM_NAME_DIALOG);
     try {
-      const { id } = await deps.evaluate(READ_SAVE_STATE);
-      if (!id || (before && id !== state.id)) continue;
-      const saved = await page(latestSavedVersion(id));
+      const { id: savedId } = await deps.evaluate(READ_SAVE_STATE);
+      if (!savedId || (before && savedId !== id)) continue;
+      const saved = await evaluateAsync(latestSavedVersion(savedId));
       lastError = null;
       if (!saved || (before && !(Number(saved.version) > Number(before.version)))) continue;
-      if (!sameSource(await page(savedSource(id, saved.version)), clicked.source)) continue;
+      if (!sameSource(await evaluateAsync(savedSource(savedId, saved.version)), state.source)) continue;
       return {
-        success: true, action: before ? 'saved' : 'saved_new', script_id: id, name: saved.name,
+        success: true, action: before ? 'saved' : 'saved_new', script_id: savedId, name: saved.name,
         version: saved.version, previous_version: before?.version ?? null,
       };
     } catch (err) {
       lastError = err.message;
     }
   }
-  throw new Error(`Clicked save, but the script did not appear on the TradingView server within 30 seconds${lastError ? ` (last error: ${lastError})` : ''}. Check it with pine_list_scripts; if it was not saved, reload the page and write the source again.`);
+  throw new Error(`Clicked save, but the script did not appear on the TradingView server within ${SAVE_TIMEOUT_SECONDS} seconds${lastError ? ` (last error: ${lastError})` : ''}. Check it with pine_list_scripts. If it was not saved, keep a copy with pine_get_source before reloading the page.`);
 }
 
 export async function getConsole() {

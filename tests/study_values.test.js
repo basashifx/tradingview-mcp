@@ -58,6 +58,15 @@ describe('getStudyValues()', () => {
     assert.deepEqual(studies[0].values, { Plot: 80, 'Plot [plot_6]': 50 });
   });
 
+  it('keeps every value even when a title looks like a generated or built-in name', async () => {
+    const { studies } = await read(study({
+      plots: ['plot_0', 'plot_1', 'plot_2', 'plot_3'].map(line),
+      titles: { plot_0: 'A [plot_2]', plot_1: 'A', plot_2: 'A', plot_3: 'constructor' },
+      row: [1, 2, 3, 4],
+    }));
+    assert.deepEqual(studies[0].values, { 'A [plot_2]': 1, A: 2, 'A [plot_2] [plot_2]': 3, constructor: 4 });
+  });
+
   it('leaves out colors, untitled internal data and alert conditions', async () => {
     const { studies } = await read(study({
       plots: ['alertcondition', 'colorer', 'bg_colorer', 'data', 'shapes', 'chars', 'arrows'].map((type, i) => ({ id: `plot_${i}`, type })),

@@ -25,7 +25,7 @@ export function registerPineTools(server) {
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 
-  server.tool('pine_save', 'Save the current Pine Script and confirm the new version on the TradingView server. Fails if the save cannot be confirmed. A new script is saved under the default name.', {}, async () => {
+  server.tool('pine_save', 'Save the current Pine Script and confirm that the TradingView server has it. Fails if that cannot be confirmed. Without unsaved changes, no new version is made and action is already_saved. A new script is saved under the default name.', {}, async () => {
     try { return jsonResult(await core.save()); }
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });

@@ -500,6 +500,7 @@ export async function getDepth() {
 const STUDY_VALUES_JS = `
   (function() {
     var sources = ${CHART_API}._chartWidget.model().model().dataSources();
+    var STATUS_COMPLETED = 2;
     var VALUE_PLOTS = ['line', 'shapes', 'chars', 'arrows', 'ohlc_open', 'ohlc_high', 'ohlc_low', 'ohlc_close'];
     function titleOf(meta, plot) {
       if (plot.type.indexOf('ohlc_') === 0) {
@@ -518,15 +519,15 @@ const STUDY_VALUES_JS = `
         var name = meta.description || meta.shortDescription || '';
         if (!name || s.properties().visible.value() === false) continue;
         var raw = s.status();
-        var status = s.isFailed() ? 'error' : raw.type === 2 ? 'ok' : 'calculating';
+        var status = s.isFailed() ? 'error' : raw.type === STATUS_COMPLETED ? 'ok' : 'calculating';
         var data = s.data();
         var row = data.size() > 0 ? data.valueAt(data.lastIndex()) : null;
         if (status === 'ok' && !row) continue;
-        var values = {};
+        var values = Object.create(null);
         (meta.plots || []).forEach(function(plot, i) {
           if (!row || VALUE_PLOTS.indexOf(plot.type) === -1) return;
           var title = titleOf(meta, plot);
-          if (title in values) title += ' [' + plot.id + ']';
+          while (title in values) title += ' [' + plot.id + ']';
           var v = row[i + 1];
           values[title] = typeof v === 'number' && isFinite(v) ? v : null;
         });

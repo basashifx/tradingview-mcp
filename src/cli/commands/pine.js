@@ -73,7 +73,7 @@ register('pine', {
       },
     }],
     ['save', {
-      description: 'Save the current Pine Script and confirm the new version on the TradingView server. Fails if the save cannot be confirmed. A new script is saved under the default name.',
+      description: 'Save the current Pine Script and confirm that the TradingView server has it. Fails if that cannot be confirmed. Without unsaved changes, no new version is made and action is already_saved. A new script is saved under the default name.',
       handler: () => core.save(),
     }],
     ['new', {
